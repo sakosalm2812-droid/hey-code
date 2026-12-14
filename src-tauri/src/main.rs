@@ -7,15 +7,38 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sysinfo::System;
-use tauri::{Emitter, Manager, PhysicalPosition, WindowEvent};
+use tauri::{Emitter, Manager, PhysicalPosition, State, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons, MessageDialogKind};
 use tauri_plugin_notification::NotificationExt;
 use uuid::Uuid;
 use wait_timeout::ChildExt;
+use dirs;
+
+mod commands;
+mod cosmos;
+mod vault;
+mod evolution;
+mod mesh;
+use evolution::{
+    evolution_get_stats, evolution_trigger_cycle, evolution_get_cycle_history,
+    evolution_get_current_cycle, evolution_get_agents, evolution_get_pheromones,
+    evolution_search_vault, evolution_approve_deployment,
+};
+use crate::commands::{
+    hey_one_process, hey_one_stream, hey_one_get_session, hey_one_resume_session,
+    hey_one_cancel, hey_one_get_pipeline_status,
+    mesh_join, mesh_get_status, mesh_leave, clipboard_sync, clipboard_get,
+    compute_offload, compute_session_status, spatial_update_position, ghost_cursor_update,
+    agent_deploy, agent_mesh_status, crdt_sync, mesh_security_status,
+    mesh_create_invitation, mesh_revoke_device,
+    memory_add, memory_get, memory_search, memory_delete, memory_clear, memory_stats,
+};
+use cosmos::{CosmosConfig, CosmosEngine, CosmosMemory, SearchQuery, SearchResult, RagContext, CosmosStats};
+use mesh::{MeshManager, MeshConfig, EncryptionType, MeshState};
 
 const ISLAND_LABEL: &str = "island";
 const MAIN_LABEL: &str = "main";
@@ -1394,9 +1417,97 @@ fn main_window_show(app: tauri::AppHandle) -> Result<Value, String> {
     Ok(serde_json::json!({ "success": true }))
 }
 
+struct CosmosState {
+    engine: Mutex<Option<CosmosEngine>>,
+}
+
+#[tauri::command]
+async fn cosmos_init(state: State<'_, CosmosState>, config: CosmosConfig) -> Result<Value, String> {
+    let mut engine = CosmosEngine::new(config).await.map_err(|e| e.to_string())?;
+    engine.initialize().await.map_err(|e| e.to_string())?;
+    *state.engine.lock().unwrap() = Some(engine);
+    Ok(serde_json::json!({ "success": true }))
+}
+
+#[tauri::command]
+async fn cosmos_write(state: State<'_, CosmosState>, memory: CosmosMemory) -> Result<Value, String> {
+    let engine = state.engine.lock().unwrap();
+    let engine = engine.as_ref().ok_or("Cosmos not initialized")?;
+    engine.write(memory).await.map_err(|e| e.to_string())?;
+    Ok(serde_json::json!({ "success": true }))
+}
+
+#[tauri::command]
+async fn cosmos_search(state: State<'_, CosmosState>, query: SearchQuery) -> Result<Value, String> {
+    let engine = state.engine.lock().unwrap();
+    let engine = engine.as_ref().ok_or("Cosmos not initialized")?;
+    let results = engine.search(query).map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(results).unwrap())
+}
+
+#[tauri::command]
+async fn cosmos_rag_context(state: State<'_, CosmosState>, query: SearchQuery, max_tokens: Option<usize>) -> Result<Value, String> {
+    let engine = state.engine.lock().unwrap();
+    let engine = engine.as_ref().ok_or("Cosmos not initialized")?;
+    let context = engine.get_rag_context(&query.query, query.scope.as_deref(), max_tokens.unwrap_or(4000)).map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(context).unwrap())
+}
+
+#[tauri::command]
+async fn cosmos_stats(state: State<'_, CosmosState>) -> Result<Value, String> {
+    let engine = state.engine.lock().unwrap();
+    let engine = engine.as_ref().ok_or("Cosmos not initialized")?;
+    let stats = engine.stats.clone().map_err(|e| e.to_string())?;
+    Ok(serde_json::to_value(stats).unwrap())
+}
+
 fn main() {
     tauri::Builder::default()
         .manage(NativeAuthorizationState::default())
+        .manage(std::sync::Mutex::new(std::collections::HashMap::<String, serde_json::Value>::new()))
+        .manage(CosmosState { engine: Mutex::new(None) })
+        .manage(crate::commands::hey_one_commands::HeyOneState::default())
+        .manage(crate::commands::VaultState {
+            vault_manager: Arc::new(Mutex::new(vault::VaultManager::new(vault::VaultConfig {
+                vault_id: "hey_vault_primary".to_string(),
+                auto_lock_minutes: 15,
+                biometric_enabled: false,
+                clipboard_clear_seconds: 30,
+                password_generator: vault::PasswordGeneratorConfig {
+                    length: 16,
+                    include_uppercase: true,
+                    include_lowercase: true,
+                    include_numbers: true,
+                    include_symbols: true,
+                    exclude_ambiguous: true,
+                    passphrase: false,
+                    word_count: 4,
+                },
+                breach_monitoring: true,
+                tpm_enabled: false,
+            }))),
+            db_path: dirs::config_dir()
+                .map(|p| p.join("hey/vault.db").to_string_lossy().to_string())
+                .unwrap_or_else(|| "hey_vault.db".to_string()),
+        })
+        // Initialize Mesh State
+        .manage(MeshState {
+            mesh_manager: Arc::new(Mutex::new(MeshManager::new(MeshConfig {
+                mesh_id: format!("hey-mesh-{}", uuid::Uuid::new_v4()),
+                encryption: EncryptionType::NoiseXX,
+                max_devices: 10,
+                heartbeat_interval_ms: 5000,
+                clipboard_sync_enabled: true,
+                compute_fusion_enabled: true,
+                spatial_enabled: true,
+                agent_mesh_enabled: true,
+                discovery_enabled: true,
+                handoff_enabled: true,
+                tpm_enabled: false,
+                attestation_enabled: true,
+                metrics_enabled: true,
+            }))),
+        })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
         .setup(|app| {
@@ -1435,6 +1546,34 @@ fn main() {
                 )?;
             }
 
+            // Initialize Cosmos memory
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let config = CosmosConfig::default();
+                if let Ok(engine) = CosmosEngine::new(config).await {
+                    if let Ok(()) = engine.initialize().await {
+                        if let Some(state) = app_handle.try_state::<CosmosState>() {
+                            *state.engine.lock().unwrap() = Some(engine);
+                            tracing::info!("Cosmos memory initialized successfully");
+                        }
+                    }
+                }
+            });
+
+            // Initialize Mesh networking
+            let mesh_handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                if let Some(state) = mesh_handle.try_state::<MeshState>() {
+                    if let Ok(mut manager) = state.mesh_manager.try_lock() {
+                        if let Err(e) = manager.start().await {
+                            tracing::warn!("Mesh start failed: {}", e);
+                        } else {
+                            tracing::info!("Mesh networking initialized successfully");
+                        }
+                    }
+                }
+            });
+
             if let Some(island) = app.get_webview_window(ISLAND_LABEL) {
                 let _ = center_island(&island);
             }
@@ -1464,7 +1603,54 @@ fn main() {
             island_set_visible,
             island_resize,
             main_window_show,
-            app_exit
+            app_exit,
+            cosmos_init,
+            cosmos_write,
+            cosmos_search,
+            cosmos_rag_context,
+            cosmos_stats,
+            evolution_get_stats,
+            evolution_trigger_cycle,
+            evolution_get_cycle_history,
+            evolution_get_current_cycle,
+            evolution_get_agents,
+            evolution_get_pheromones,
+            evolution_search_vault,
+            evolution_approve_deployment,
+            crate::commands::vault_unlock,
+            crate::commands::vault_lock,
+            crate::commands::vault_get_status,
+            crate::commands::vault_generate_password,
+            // HEY One pipeline commands
+            hey_one_process,
+            hey_one_stream,
+            hey_one_get_session,
+            hey_one_resume_session,
+            hey_one_cancel,
+            hey_one_get_pipeline_status,
+            // Mesh commands
+            mesh_join,
+            mesh_get_status,
+            mesh_leave,
+            clipboard_sync,
+            clipboard_get,
+            compute_offload,
+            compute_session_status,
+            spatial_update_position,
+            ghost_cursor_update,
+            agent_deploy,
+            agent_mesh_status,
+            crdt_sync,
+            mesh_security_status,
+            mesh_create_invitation,
+            mesh_revoke_device,
+            // System tray memory commands
+            memory_add,
+            memory_get,
+            memory_search,
+            memory_delete,
+            memory_clear,
+            memory_stats,
         ])
         .run(tauri::generate_context!())
         .expect("error while running HEY");
