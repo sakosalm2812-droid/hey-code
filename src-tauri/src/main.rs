@@ -36,6 +36,7 @@ use crate::commands::{
     agent_deploy, agent_mesh_status, crdt_sync, mesh_security_status,
     mesh_create_invitation, mesh_revoke_device,
     memory_add, memory_get, memory_search, memory_delete, memory_clear, memory_stats,
+    file_read, file_write, file_create_dir, file_list, file_delete,
 };
 use cosmos::{CosmosConfig, CosmosEngine, CosmosMemory, SearchQuery, SearchResult, RagContext, CosmosStats};
 use mesh::{MeshManager, MeshConfig, EncryptionType, MeshState};
@@ -1651,6 +1652,12 @@ fn main() {
             memory_delete,
             memory_clear,
             memory_stats,
+            // File access commands (scoped to user home)
+            file_read,
+            file_write,
+            file_create_dir,
+            file_list,
+            file_delete,
         ])
         .run(tauri::generate_context!())
         .expect("error while running HEY");
